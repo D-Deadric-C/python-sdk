@@ -596,7 +596,14 @@ def _create_output_model(original_annotation: Any, type_expr: Any, func_name: st
             model = _create_wrapped_model(func_name, original_annotation)
             wrap_output = True
 
-        # Case 5: Other class types (dataclasses, regular classes with annotations)
+        # Case 5: Classes pydantic serializes as a JSON scalar (Enum, UUID, datetime, Decimal, Path,
+        # AnyUrl...). Their type hints (none, or only private ones) don't describe the value, so
+        # Case 6 would drop the output or build an empty object model.
+        elif _serializes_as_json_scalar(type_annotation):
+            model = _create_wrapped_model(func_name, original_annotation)
+            wrap_output = True
+
+        # Case 6: Other class types (dataclasses, regular classes with annotations)
         else:
             type_hints = get_type_hints(type_annotation)
             if type_hints:
@@ -668,6 +675,18 @@ def _as_typing_extensions_typeddict(td_type: type[Any]) -> type[Any]:  # pragma:
         if hasattr(td_type, attr):
             setattr(rebuilt, attr, getattr(td_type, attr))
     return rebuilt
+
+
+def _serializes_as_json_scalar(type_annotation: type[Any]) -> bool:
+    """Whether pydantic's JSON schema for the type is a scalar (not an object or array)."""
+    try:
+        schema = TypeAdapter(type_annotation).json_schema()
+    except PydanticUserError:
+        # No pydantic schema (e.g. a plain annotated class); Case 6 decides.
+        return False
+    # A self-referencing class comes back as a top-level $ref to its own (object) definition.
+    # Arrays (e.g. NamedTuple) are left to Case 6, which keeps their existing behaviour.
+    return schema.get("type") not in ("object", "array") and "$ref" not in schema
 
 
 def _create_wrapped_model(func_name: str, annotation: Any) -> type[BaseModel]:

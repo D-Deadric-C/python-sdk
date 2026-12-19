@@ -5,7 +5,12 @@
 # pyright: reportUnknownLambdaType=false
 # pyright: reportMissingTypeArgument=false
 # pyright: reportUnknownVariableType=false
+import datetime
+import decimal
+import enum
+import pathlib
 import typing
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, Final, NamedTuple, NotRequired, Required, TypedDict
@@ -18,6 +23,7 @@ from inline_snapshot import snapshot
 from mcp_types import CallToolResult, ContentBlock, EmbeddedResource, InputRequiredResult, TextContent
 from pydantic import (
     AfterValidator,
+    AnyHttpUrl,
     BaseModel,
     BeforeValidator,
     Field,
@@ -813,6 +819,165 @@ def test_structured_output_primitives():
         "properties": {"result": {"type": "string", "format": "binary"}},
         "required": ["result"],
     }
+
+
+class _Color(enum.Enum):
+    RED = "red"
+
+
+@dataclass
+class _TreeNode:
+    name: str
+    child: "_TreeNode | None" = None
+
+
+@pytest.mark.anyio
+async def test_url_return_reaches_the_client_as_a_wrapped_structured_result():
+    """SDK-defined: a tool returning a pydantic URL sends the URL as `{"result": ...}`, not an empty object."""
+
+    def homepage() -> AnyHttpUrl:
+        return AnyHttpUrl("https://example.com/docs")
+
+    mcp = MCPServer("srv")
+    mcp.add_tool(homepage)
+
+    async with Client(mcp) as client:
+        listed = await client.list_tools()
+        result = await client.call_tool("homepage", {})
+
+    assert listed.tools[0].output_schema == snapshot(
+        {
+            "properties": {"result": {"format": "uri", "minLength": 1, "type": "string"}},
+            "required": ["result"],
+            "type": "object",
+        }
+    )
+    assert result.structured_content == snapshot({"result": "https://example.com/docs"})
+
+
+@pytest.mark.parametrize(
+    ("annotation", "value", "expected_schema", "expected_content"),
+    [
+        (
+            _Color,
+            _Color.RED,
+            snapshot(
+                {
+                    "$defs": {"_Color": {"enum": ["red"], "title": "_Color", "type": "string"}},
+                    "properties": {"result": {"$ref": "#/$defs/_Color"}},
+                    "required": ["result"],
+                    "type": "object",
+                }
+            ),
+            snapshot({"result": "red"}),
+        ),
+        (
+            uuid.UUID,
+            uuid.UUID(int=1),
+            snapshot(
+                {
+                    "properties": {"result": {"format": "uuid", "type": "string"}},
+                    "required": ["result"],
+                    "type": "object",
+                }
+            ),
+            snapshot({"result": "00000000-0000-0000-0000-000000000001"}),
+        ),
+        (
+            datetime.datetime,
+            datetime.datetime(2026, 1, 2, 3, 4, 5),
+            snapshot(
+                {
+                    "properties": {"result": {"format": "date-time", "type": "string"}},
+                    "required": ["result"],
+                    "type": "object",
+                }
+            ),
+            snapshot({"result": "2026-01-02T03:04:05"}),
+        ),
+        (
+            decimal.Decimal,
+            decimal.Decimal("1.50"),
+            snapshot(
+                {
+                    "properties": {
+                        "result": {
+                            "anyOf": [
+                                {"type": "number"},
+                                {"pattern": "^(?!^[-+.]*$)[+-]?0*\\d*\\.?\\d*$", "type": "string"},
+                            ]
+                        }
+                    },
+                    "required": ["result"],
+                    "type": "object",
+                }
+            ),
+            snapshot({"result": "1.50"}),
+        ),
+        (
+            pathlib.PurePosixPath,
+            pathlib.PurePosixPath("docs/a.txt"),
+            snapshot(
+                {
+                    "properties": {"result": {"format": "path", "type": "string"}},
+                    "required": ["result"],
+                    "type": "object",
+                }
+            ),
+            snapshot({"result": "docs/a.txt"}),
+        ),
+    ],
+)
+def test_json_scalar_return_types_are_wrapped_in_result(
+    annotation: Any, value: Any, expected_schema: Any, expected_content: Any
+):
+    """SDK-defined: classes pydantic serializes as a JSON scalar get the same `{"result": ...}` wrapper as `str`."""
+
+    def func() -> None:  # pragma: no cover
+        return None
+
+    func.__annotations__["return"] = annotation
+    meta = func_metadata(func)
+    result = meta.convert_result(value)
+
+    assert meta.output_schema == expected_schema
+    assert isinstance(result, CallToolResult)
+    assert result.structured_content == expected_content
+
+
+def test_self_referencing_dataclass_return_keeps_its_object_schema():
+    """SDK-defined: a class whose JSON schema is a top-level `$ref` is still structured as an object, not wrapped."""
+
+    def tree() -> _TreeNode:  # pragma: no cover
+        return _TreeNode("root")
+
+    meta = func_metadata(tree)
+    result = meta.convert_result(_TreeNode("root", _TreeNode("leaf")))
+
+    assert meta.output_schema == snapshot(
+        {
+            "$defs": {
+                "_TreeNode": {
+                    "properties": {
+                        "name": {"type": "string"},
+                        "child": {"anyOf": [{"$ref": "#/$defs/_TreeNode"}, {"type": "null"}], "default": None},
+                    },
+                    "required": ["name"],
+                    "title": "_TreeNode",
+                    "type": "object",
+                }
+            },
+            "properties": {
+                "name": {"type": "string"},
+                "child": {"anyOf": [{"$ref": "#/$defs/_TreeNode"}, {"type": "null"}], "default": None},
+            },
+            "required": ["name"],
+            "title": "_TreeNode",
+            "type": "object",
+        }
+    )
+    assert isinstance(result, CallToolResult)
+    assert result.structured_content == snapshot({"name": "root", "child": {"name": "leaf", "child": None}})
 
 
 def test_structured_output_generic_types():
